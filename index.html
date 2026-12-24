@@ -1080,6 +1080,10 @@ function createDrawing(img, opt = {}) {
   const sg = make().getContext('2d', { willReadFrequently: true });
   sg.fillStyle = '#fff'; sg.fillRect(0, 0, W, H); sg.drawImage(img, 0, 0, W, H);
   const src = sg.getImageData(0, 0, W, H);
+  const orig = new Uint8ClampedArray(src.data);
+  let sat = 0;
+  for (let i = 0; i < N; i++) if (Math.max(orig[i*4], orig[i*4+1], orig[i*4+2]) - Math.min(orig[i*4], orig[i*4+1], orig[i*4+2]) > 40) sat++;
+  const isColor = sat > N * .04;
   // flatten grey paper to white
   const bg = make().getContext('2d', { willReadFrequently: true });
   bg.filter = 'blur(20px)'; bg.drawImage(sg.canvas, -20, -20, W + 40, H + 40);
@@ -1092,9 +1096,19 @@ function createDrawing(img, opt = {}) {
     }
     gray[i] = sum / 3;
   }
+  // colored art: a line is what is darker than its surroundings, even if soft
+  let local = null;
+  if (isColor) {
+    for (let i = 0; i < N; i++) gray[i] = (orig[i*4]*3 + orig[i*4+1]*6 + orig[i*4+2]) / 10;
+    d.set(orig);
+    const lg = make().getContext('2d', { willReadFrequently: true });
+    lg.filter = 'blur(5px)'; lg.drawImage(sg.canvas, 0, 0);
+    local = lg.getImageData(0, 0, W, H).data;
+  }
+  const ink = i => local ? gray[i] < (local[i*4]*3 + local[i*4+1]*6 + local[i*4+2]) / 10 - 12 : gray[i] < 175;
   // Zhang-Suen thinning -> one pixel centre lines
   const s = new Uint8Array(N);
-  for (let y = 1; y < H-1; y++) for (let x = 1; x < W-1; x++) s[y*W+x] = gray[y*W+x] < 175 ? 1 : 0;
+  for (let y = 1; y < H-1; y++) for (let x = 1; x < W-1; x++) s[y*W+x] = ink(y*W+x) ? 1 : 0;
   const ring = [-W, -W+1, 1, W+1, W, W-1, -1, -W-1];
   let cand = []; for (let i = 0; i < N; i++) if (s[i]) cand.push(i);
   for (let changed = true; changed; ) {
@@ -1131,7 +1145,7 @@ function createDrawing(img, opt = {}) {
       const q = n.reduce((m, j) => score(j) > score(m) ? j : m);
       left[q] = 0; path.push(q);
     }
-    paths.push(path);
+    if (!isColor || path.length > 6) paths.push(path);
   }
   // order: strokes around the focus first, long outlines before details
   const f = opt.focus || { x: .5, y: .6 };
@@ -1151,7 +1165,7 @@ function createDrawing(img, opt = {}) {
     }
   }
   // every pixel appears with its nearest stroke (no squares, no jump at the end)
-  const time = new Float32Array(N).fill(-1), queue = new Int32Array(N), pts = [];
+  const time = new Float32Array(N).fill(-1), queue = new Int32Array(N), depth = new Uint8Array(N), pts = [];
   let t = 0, tail = 0;
   for (const p of ordered) {
     t += 4;
@@ -1161,22 +1175,23 @@ function createDrawing(img, opt = {}) {
     const i = queue[h];
     for (const o of ring) {
       const j = i + o;
-      if (j >= 0 && j < N && time[j] < 0 && Math.abs(j%W - i%W) <= 1) { time[j] = time[i]; queue[tail++] = j; }
+      if (j >= 0 && j < N && time[j] < 0 && Math.abs(j%W - i%W) <= 1) { time[j] = time[i]; depth[j] = Math.min(255, depth[i] + 1); queue[tail++] = j; }
     }
   }
-  const order = Array.from({ length: N }, (_, i) => i).filter(i => gray[i] < 250);
-  // colored areas are painted after the lines, in brush sweeps
-  const colored = i => Math.max(d[i*4], d[i*4+1], d[i*4+2]) - Math.min(d[i*4], d[i*4+1], d[i*4+2]) > 30;
+  // colored art: lines first, then everything else is painted with slanted brush strokes
   let end = t;
-  const col = order.filter(colored);
-  if (col.length > N * .03) {
-    const span = t * .3;
-    for (const i of col) {
-      const x = i%W, row = (i/W|0) / 40 | 0;
-      time[i] = t + span * (row + (row % 2 ? 1 - x/W : x/W)) / (H/40 + 1);
+  if (isColor) {
+    const span = t * .6, BAND = 130, bands = Math.ceil((W + H) / BAND) + 1;
+    for (let i = 0; i < N; i++) {
+      if (depth[i] <= 2 && ink(i)) continue;
+      const x = i%W, y = i/W|0, v = x - y;
+      const u = Math.max(0, x + y + 16 * Math.sin(v / 23) + 7 * Math.sin(v / 7));
+      const band = u / BAND | 0, along = (v + H) / (W + H);
+      time[i] = t + span * (band + (band % 2 ? 1 - along : along)) / bands;
     }
     end = t + span;
   }
+  const order = Array.from({ length: N }, (_, i) => i).filter(i => isColor || gray[i] < 250);
   order.sort((a, z) => time[a] - time[z]);
   const out = make(), og = out.getContext('2d');
   const frame = og.createImageData(W, H);
@@ -1249,6 +1264,7 @@ function createDrawing(img, opt = {}) {
       lineArtC,
     };
   }
+
 
   // ===== Pure Frame Renderer (np.where(full <= now, origRGBA, 255) + Exact Realistic Hand Nib) =====
   function getClipAt(t) {
